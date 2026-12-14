@@ -56,7 +56,7 @@ Deliberate stubs (all documented at the function):
 
 | Operation | Behavior |
 |---|---|
-| mmap/munmap | `-1` ENODEV; SQLite falls back to pread/pwrite |
+| mmap/munmap | ENODEV, **except** WAL `-shm` regions (see WAL note) |
 | flock, fcntl F_SETLK/F_SETLKW | no-op success (single process) |
 | fcntl F_GETLK | reports lock free |
 | sockets (socket/connect/getsockname) | ENOSYS |
@@ -65,10 +65,17 @@ Deliberate stubs (all documented at the function):
 | futimes | ENOSYS (no fd-based utimes in Go wasip1 syscall) |
 | fchown | ENOSYS |
 
-Known limitation: **WAL does not work** — `PRAGMA journal_mode=WAL`
-reports `wal` but writes fail with SQLITE_IOERR because WAL shared memory
-needs mmap. Use the default DELETE journal (or TRUNCATE). Multi-process
-locking semantics are not provided.
+WAL works within a single guest process: `Xmmap` emulates MAP_SHARED for
+`-shm` files with a heap buffer shared between mappings of the same region
+(keyed by dev/ino/offset), pread-filled at map time and written back on
+the last munmap (the unix VFS never calls msync/madvise). Verified:
+single-connection round-trip across restarts, two `sql.DB` handles seeing
+each other's commits, checkpoint(TRUNCATE), and crash recovery (guest
+exits after commit without close; next open recovers from `-wal` despite
+the stale `-shm`). Caveats: `-shm` on disk is only updated at unmap, and
+the emulation is single-process by construction — which is all a wasip1
+guest can be. Non-WAL mmap (e.g. `PRAGMA mmap_size`) still returns ENODEV.
+Multi-process locking semantics are not provided.
 
 ## Build and test
 
@@ -78,7 +85,8 @@ GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build modernc.org/sqlite
 ```
 
 Verified 2026-12-15: file-backed create/insert/update/query round-trip
-(`PASS count=2` on second run = persistence), `:memory:` DB works, host
+(`PASS count=2` on second run = persistence), `:memory:` DB works, WAL
+round-trip + reopen + multi-handle + crash recovery, host
 darwin/arm64 builds of libc/sqlite/memory unaffected, and word-learning-go
 builds for wasip1 against these forks (via `-modfile` replaces, 36 MB wasm;
 build-only — not run).

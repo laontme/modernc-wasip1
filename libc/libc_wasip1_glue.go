@@ -40,6 +40,27 @@ import (
 var (
 	openFlagsMu sync.Mutex
 	openFlags   = map[int32]int32{}
+	openPaths   = map[int32]string{}
+)
+
+// Fake MAP_SHARED mappings for SQLite WAL -shm regions; see Xmmap.
+type shmMapKey struct {
+	dev, ino    uint64
+	off, length int64
+}
+
+type shmMapping struct {
+	key  shmMapKey
+	base uintptr
+	buf  []byte
+	fd   int32 // own fd on the -shm file, used for pread/pwrite
+	refs int
+}
+
+var (
+	shmMu     sync.Mutex
+	shmMaps   = map[shmMapKey]*shmMapping{}
+	shmByAddr = map[uintptr]*shmMapping{}
 )
 
 const (
@@ -435,6 +456,7 @@ func Xopen(t *TLS, pathname uintptr, flags int32, args uintptr) int32 {
 	}
 	openFlagsMu.Lock()
 	openFlags[int32(fd)] = flags
+	openPaths[int32(fd)] = GoString(pathname)
 	openFlagsMu.Unlock()
 	return int32(fd)
 }
@@ -533,6 +555,7 @@ func Xclose(t *TLS, fd int32) int32 {
 	}
 	openFlagsMu.Lock()
 	delete(openFlags, fd)
+	delete(openPaths, fd)
 	openFlagsMu.Unlock()
 	return 0
 }
@@ -697,17 +720,96 @@ func Xgeteuid(t *TLS) types.Uid_t {
 // void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
 
 func Xmmap(t *TLS, addr uintptr, length types.Size_t, prot, flags, fd int32, offset types.Off_t) uintptr {
-	// No mmap in wasip1. SQLite's unix VFS falls back to pread/pwrite.
-	t.setErrno(errno.ENODEV)
-	return ^uintptr(0) // (void*)-1
+	// wasip1 has no mmap. One exception: SQLite's WAL shared-memory index
+	// (-shm file) is accessed through a MAP_SHARED mapping that, in a
+	// single-process guest, can be emulated with a heap buffer shared
+	// between mappings of the same file region and flushed back on the
+	// last munmap. Real mmap would provide crash coherence via the page
+	// cache; here a killed guest leaves a stale -shm file, which WAL
+	// recovery rebuilds from the -wal file on next open.
+	const mapShared = 1 // darwin MAP_SHARED
+	if fd < 0 || flags&mapShared == 0 {
+		t.setErrno(errno.ENODEV)
+		return ^uintptr(0)
+	}
+	openFlagsMu.Lock()
+	path := openPaths[fd]
+	openFlagsMu.Unlock()
+	if !strings.HasSuffix(path, "-shm") {
+		t.setErrno(errno.ENODEV)
+		return ^uintptr(0)
+	}
+	var ks unix.Stat_t
+	if err := unix.Fstat(int(fd), &ks); err != nil {
+		t.setErrno(err)
+		return ^uintptr(0)
+	}
+	key := shmMapKey{dev: ks.Dev, ino: ks.Ino, off: int64(offset), length: int64(length)}
+	shmMu.Lock()
+	defer shmMu.Unlock()
+	if r, ok := shmMaps[key]; ok {
+		r.refs++
+		return r.base
+	}
+	// Take our own fd for the registry's pread/pwrite: syscall.Dup is
+	// ENOSYS on wasip1, and sqlite may close its shm fd before the last
+	// munmap flush in multi-connection setups.
+	ioFd, err := unix.Open(path, unix.O_RDWR, 0)
+	if err != nil {
+		t.setErrno(err)
+		return ^uintptr(0)
+	}
+	buf := make([]byte, length)
+	for read := 0; read < len(buf); {
+		n, err := unix.Pread(ioFd, buf[read:], int64(offset)+int64(read))
+		if n > 0 {
+			read += n
+		}
+		if err != nil || n == 0 {
+			break
+		}
+	}
+	r := &shmMapping{key: key, base: uintptr(unsafe.Pointer(&buf[0])), buf: buf, fd: int32(ioFd), refs: 1}
+	shmMaps[key] = r
+	shmByAddr[r.base] = r
+	return r.base
 }
 
 // int munmap(void *addr, size_t length);
 
 func Xmunmap(t *TLS, addr uintptr, length types.Size_t) int32 {
-	t.setErrno(errno.ENODEV)
-	return -1
-
+	shmMu.Lock()
+	defer shmMu.Unlock()
+	r, ok := shmByAddr[addr]
+	if !ok {
+		t.setErrno(errno.ENODEV)
+		return -1
+	}
+	r.refs--
+	if r.refs > 0 {
+		return 0
+	}
+	// Last reference: flush the region back to the -shm file.
+	for written := 0; written < len(r.buf); {
+		n, err := unix.Pwrite(int(r.fd), r.buf[written:], r.key.off+int64(written))
+		if n > 0 {
+			written += n
+		}
+		if err != nil {
+			unix.Close(int(r.fd))
+			delete(shmMaps, r.key)
+			delete(shmByAddr, r.base)
+			t.setErrno(err)
+			return -1
+		}
+		if n == 0 {
+			break
+		}
+	}
+	unix.Close(int(r.fd))
+	delete(shmMaps, r.key)
+	delete(shmByAddr, r.base)
+	return 0
 }
 
 // int gettimeofday(struct timeval *tv, struct timezone *tz);
