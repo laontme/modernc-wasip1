@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE-MMAP-GO file.
 
-//go:build unix && !wasip1
+//go:build unix && !(wasip1 || wasip2)
 
 // Modifications (c) 2017 The Memory Authors.
 

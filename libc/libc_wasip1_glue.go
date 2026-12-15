@@ -9,7 +9,7 @@
 // translateWasip1Errno (see libc_wasip1_errno.go). Unsupported operations
 // (mmap, flock, sockets, dlopen, ...) stub to ENOSYS/ENODEV; see bodies.
 
-//go:build wasip1 && wasm
+//go:build (wasip1 || wasip2) && wasm
 
 package libc // import "modernc.org/libc"
 
